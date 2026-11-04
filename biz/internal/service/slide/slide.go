@@ -457,11 +457,9 @@ func (s *SlideService) ServeSlideAsset(ctx context.Context, c *app.RequestContex
 		s.serveCOSObject(ctx, c, objectPath, "private, no-store", true, slideAssetTransformer(assetPath, slug))
 		return
 	}
-	if assetPath == "index.html" {
-		s.serveCOSObject(ctx, c, objectPath, "public, max-age=300", false, slideAssetTransformer(assetPath, slug))
-		return
-	}
-	s.redirectCOSObject(ctx, c, objectPath)
+	// Keep the entire deck on the API origin. Redirecting modules to COS both
+	// requires bucket CORS and makes relative imports resolve to unsigned COS URLs.
+	s.serveCOSObject(ctx, c, objectPath, "public, max-age=300", false, slideAssetTransformer(assetPath, slug))
 }
 
 func (s *SlideService) ServeSlideCover(ctx context.Context, c *app.RequestContext) {
