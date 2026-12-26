@@ -10,6 +10,11 @@ import (
 	"personal-page-be/biz/internal/domain"
 )
 
+var (
+	ErrBlogDraftConflict   = errors.New("draft revision conflict")
+	ErrBlogAddressConflict = errors.New("blog address already in use")
+)
+
 func (Repo *Repository) CountBlogPosts() (int64, error) {
 	var count int64
 	err := Repo.DB.Model(&domain.BlogPostEntity{}).Count(&count).Error
@@ -35,51 +40,25 @@ func (Repo *Repository) FindBlogPostByID(postID uint) (*domain.BlogPostEntity, e
 
 func (Repo *Repository) FindBlogPostBySlug(slug string) (*domain.BlogPostEntity, error) {
 	var post domain.BlogPostEntity
-	err := Repo.DB.Where("slug = ?", slug).Limit(1).Find(&post).Error
+	err := blogPostByAddress(Repo.DB, slug).Limit(1).Find(&post).Error
 	return &post, err
 }
 
 func (Repo *Repository) FindPublishedBlogPostBySlugOrLegacy(value string) (*domain.BlogPostEntity, error) {
 	var post domain.BlogPostEntity
-	legacy := strings.Trim(value, "/")
-	if strings.HasPrefix(legacy, "pages/") {
-		legacy = strings.TrimPrefix(legacy, "pages/")
-	}
-	err := Repo.DB.Where("status = ? AND (slug = ? OR legacy_permalink = ? OR legacy_permalink = ?)",
-		domain.BlogStatusPublished, value, value, "/pages/"+legacy+"/").Limit(1).Find(&post).Error
+	err := blogPostByAddress(Repo.DB, value).Where("status = ?", domain.BlogStatusPublished).Limit(1).Find(&post).Error
 	return &post, err
 }
 
-func (Repo *Repository) ListBlogPosts(admin bool, offset, limit int, query, category, tag, sortBy string) (*[]domain.BlogPostEntity, int64, error) {
-	var posts []domain.BlogPostEntity
-	var count int64
-	db := Repo.DB.Model(&domain.BlogPostEntity{})
-	revisionID := "blog_posts.published_revision_id"
-	if !admin {
-		db = db.Where("status = ?", domain.BlogStatusPublished)
-	} else {
-		revisionID = "CASE WHEN blog_posts.draft_revision_id <> 0 THEN blog_posts.draft_revision_id ELSE blog_posts.published_revision_id END"
-	}
-	db = db.Joins("JOIN blog_post_revisions ON blog_post_revisions.id = " + revisionID)
-	if query != "" {
-		like := "%" + query + "%"
-		db = db.Where("blog_post_revisions.title LIKE ? OR blog_post_revisions.description LIKE ?", like, like)
-	}
-	if category != "" {
-		db = db.Where("blog_post_revisions.categories LIKE ?", "%\""+category+"\"%")
-	}
-	if tag != "" {
-		db = db.Where("blog_post_revisions.tags LIKE ?", "%\""+tag+"\"%")
-	}
-	if err := db.Count(&count).Error; err != nil {
-		return nil, 0, err
-	}
-	order := "blog_posts.pinned DESC, blog_posts.pinned_at DESC, COALESCE(blog_posts.published_at, blog_posts.created_at) DESC, blog_posts.id DESC"
-	if sortBy == "time" {
-		order = "COALESCE(blog_posts.published_at, blog_posts.created_at) DESC, blog_posts.id DESC"
-	}
-	err := db.Order(order).Offset(offset).Limit(limit).Find(&posts).Error
-	return &posts, count, err
+func blogAddress(value string) string {
+	return strings.TrimPrefix(strings.Trim(value, "/"), "pages/")
+}
+
+func blogPostByAddress(db *gorm.DB, value string) *gorm.DB {
+	address := blogAddress(value)
+	aliases := db.Model(&domain.BlogPostAliasEntity{}).Select("post_id").Where("address = ?", address)
+	return db.Where("(slug = ? OR legacy_permalink IN ? OR id IN (?))",
+		address, []string{"/pages/" + address + "/", "/" + address + "/"}, aliases)
 }
 
 func (Repo *Repository) FindBlogRevisionByID(revisionID uint) (*domain.BlogRevisionEntity, error) {
@@ -101,31 +80,26 @@ func (Repo *Repository) CreateBlogPost(post *domain.BlogPostEntity, revision *do
 		}
 		revision.PostID = post.ID
 		revision.Version = 1
+		revision.Slug, revision.LegacyPermalink = post.Slug, post.LegacyPermalink
 		if err := tx.Create(revision).Error; err != nil {
 			return err
 		}
 		post.DraftRevisionID = revision.ID
 		if publish {
-			now := revision.CreatedAt
-			if now.IsZero() {
-				now = time.Now()
-			}
-			post.Status = domain.BlogStatusPublished
-			post.PublishedRevisionID = revision.ID
-			post.PublishedAt = &now
+			return publishBlogRevision(tx, post, revision, revision.CreatedAt)
 		}
 		return tx.Save(post).Error
 	})
 }
 
-func (Repo *Repository) SaveBlogDraft(postID, baseRevisionID uint, revision *domain.BlogRevisionEntity) (*domain.BlogPostEntity, error) {
+func (Repo *Repository) SaveBlogDraft(postID, baseRevisionID uint, revision *domain.BlogRevisionEntity, publish bool) (*domain.BlogPostEntity, error) {
 	var result domain.BlogPostEntity
 	err := Repo.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&result, postID).Error; err != nil {
 			return err
 		}
-		if baseRevisionID != 0 && result.DraftRevisionID != baseRevisionID {
-			return errors.New("draft revision conflict")
+		if result.DraftRevisionID != baseRevisionID {
+			return ErrBlogDraftConflict
 		}
 		var maxVersion int
 		if err := tx.Model(&domain.BlogRevisionEntity{}).Where("post_id = ?", postID).Select("COALESCE(MAX(version), 0)").Scan(&maxVersion).Error; err != nil {
@@ -133,19 +107,19 @@ func (Repo *Repository) SaveBlogDraft(postID, baseRevisionID uint, revision *dom
 		}
 		revision.PostID = postID
 		revision.Version = maxVersion + 1
+		if revision.Slug == "" {
+			revision.Slug, revision.LegacyPermalink = result.Slug, result.LegacyPermalink
+		}
 		if err := tx.Create(revision).Error; err != nil {
 			return err
 		}
 		result.DraftRevisionID = revision.ID
+		if publish {
+			return publishBlogRevision(tx, &result, revision, time.Now())
+		}
 		return tx.Save(&result).Error
 	})
 	return &result, err
-}
-
-func (Repo *Repository) UpdateBlogPostIdentity(postID uint, slug, legacyPermalink string) error {
-	return Repo.DB.Model(&domain.BlogPostEntity{}).Where("id = ?", postID).Updates(map[string]interface{}{
-		"slug": slug, "legacy_permalink": legacyPermalink,
-	}).Error
 }
 
 func (Repo *Repository) PublishBlogPost(postID uint) (*domain.BlogPostEntity, error) {
@@ -157,13 +131,76 @@ func (Repo *Repository) PublishBlogPost(postID uint) (*domain.BlogPostEntity, er
 		if post.DraftRevisionID == 0 {
 			return errors.New("missing draft revision")
 		}
-		now := time.Now()
-		post.Status = domain.BlogStatusPublished
-		post.PublishedRevisionID = post.DraftRevisionID
-		post.PublishedAt = &now
-		return tx.Save(&post).Error
+		var revision domain.BlogRevisionEntity
+		if err := tx.Select("id", "slug", "legacy_permalink").Where("post_id = ?", postID).First(&revision, post.DraftRevisionID).Error; err != nil {
+			return err
+		}
+		return publishBlogRevision(tx, &post, &revision, time.Now())
 	})
 	return &post, err
+}
+
+// The caller owns the post row lock. Commit the selected version, canonical
+// address and all aliases together, including posts created before aliases.
+func publishBlogRevision(tx *gorm.DB, post *domain.BlogPostEntity, revision *domain.BlogRevisionEntity, at time.Time) error {
+	if revision.Slug == "" {
+		revision.Slug, revision.LegacyPermalink = post.Slug, post.LegacyPermalink
+	}
+	if post.PublishedRevisionID == 0 || revision.Slug != post.Slug || revision.LegacyPermalink != post.LegacyPermalink {
+		addresses := []string{revision.Slug, revision.LegacyPermalink}
+		if post.PublishedRevisionID != 0 {
+			addresses = append(addresses, post.Slug, post.LegacyPermalink)
+		}
+		if err := reserveBlogAddresses(tx, post.ID, addresses); err != nil {
+			return err
+		}
+	}
+	post.Slug, post.LegacyPermalink = revision.Slug, revision.LegacyPermalink
+	post.Status = domain.BlogStatusPublished
+	post.PublishedRevisionID = revision.ID
+	post.PublishedAt = &at
+	return tx.Save(post).Error
+}
+
+func reserveBlogAddresses(tx *gorm.DB, postID uint, addresses []string) error {
+	var keys, permalinks []string
+	var aliases []domain.BlogPostAliasEntity
+	seen := map[string]bool{}
+	for _, address := range addresses {
+		key := blogAddress(address)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		keys = append(keys, key)
+		permalinks = append(permalinks, "/pages/"+key+"/", "/"+key+"/")
+		aliases = append(aliases, domain.BlogPostAliasEntity{Address: key, PostID: postID})
+	}
+	// Existing installations have canonical and legacy URLs without alias rows.
+	var conflicts int64
+	if err := tx.Model(&domain.BlogPostEntity{}).
+		Where("id <> ? AND (slug IN ? OR legacy_permalink IN ?)", postID, keys, permalinks).
+		Count(&conflicts).Error; err != nil {
+		return err
+	}
+	if conflicts != 0 {
+		return ErrBlogAddressConflict
+	}
+	// A concurrent writer may reserve the same address. The unique key picks
+	// one owner. A locking read also sees that winner under MySQL repeatable read.
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&aliases).Error; err != nil {
+		return err
+	}
+	var claims []domain.BlogPostAliasEntity
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("address IN ?", keys).Find(&claims).Error; err != nil {
+		return err
+	}
+	for _, claim := range claims {
+		if claim.PostID != postID {
+			return ErrBlogAddressConflict
+		}
+	}
+	return nil
 }
 
 func (Repo *Repository) SetBlogPostStatus(postID uint, status string) error {
@@ -258,7 +295,7 @@ func (Repo *Repository) ListApprovedBlogComments(postID uint, offset, limit int)
 	if err := db.Count(&count).Error; err != nil {
 		return nil, 0, err
 	}
-	err := db.Order("created_at DESC").Offset(offset).Limit(limit).Find(&comments).Error
+	err := db.Order("created_at DESC, id DESC").Offset(offset).Limit(limit).Find(&comments).Error
 	return &comments, count, err
 }
 
@@ -272,7 +309,7 @@ func (Repo *Repository) ListBlogComments(status string, offset, limit int) (*[]d
 	if err := db.Count(&count).Error; err != nil {
 		return nil, 0, err
 	}
-	err := db.Order("created_at DESC").Offset(offset).Limit(limit).Find(&comments).Error
+	err := db.Order("created_at DESC, id DESC").Offset(offset).Limit(limit).Find(&comments).Error
 	return &comments, count, err
 }
 

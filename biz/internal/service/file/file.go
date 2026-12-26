@@ -15,13 +15,14 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/utils"
 	"github.com/google/uuid"
 	"github.com/tencentyun/cos-go-sdk-v5"
-	"gorm.io/gorm"
 	"personal-page-be/biz/internal/constant"
 	"personal-page-be/biz/internal/domain"
 	"personal-page-be/biz/internal/dto"
 	"personal-page-be/biz/internal/response"
 	U "personal-page-be/biz/internal/utils"
 )
+
+const signedURLLifetime = time.Hour
 
 func GenerateFileKey() string {
 	return U.RandSeq(8)
@@ -51,6 +52,10 @@ func (s *FileService) uploadSignedFile(ctx context.Context, c *app.RequestContex
 	}
 	if req.Name == "" {
 		response.Error(c, 2001, "文件名不能为空")
+		return
+	}
+	if req.MaxDownload < 0 {
+		response.Error(c, 2001, "最大领取次数不能为负数")
 		return
 	}
 	if req.Key != "" && !U.IsAlphanumeric(req.Key) {
@@ -94,20 +99,83 @@ func (s *FileService) uploadSignedFile(ctx context.Context, c *app.RequestContex
 		DownloadCount: 0,
 		OSSPath:       s.generateFilePath(req.Name),
 	}
-	if err := s.Repo.SaveFile(entity); err != nil {
-		response.Error(c, 5001, "保存文件数据失败: "+err.Error())
-		return
-	}
-
 	signedURL, err := s.getSignedURL(ctx, http.MethodPut, entity.OSSPath, entity.Name)
 	if err != nil {
 		response.Error(c, 5001, "生成上传 URL 失败: "+err.Error())
 		return
 	}
-	response.OK(c, utils.H{
+	// Existing clients do not send a confirmation after their PUT. Only
+	// require it when the client has opted into the two-step protocol.
+	if req.RequireConfirmation {
+		expires := time.Now().Add(signedURLLifetime)
+		entity.UploadPending = true
+		entity.CleanupAt = &expires
+	}
+	if err := s.Repo.SaveFile(entity); err != nil {
+		response.Error(c, 5001, "保存文件数据失败: "+err.Error())
+		return
+	}
+	data := utils.H{
 		"signedUrl": signedURL,
 		"key":       entity.Key,
-	}, "ok")
+	}
+	if entity.UploadPending {
+		data["uploadId"] = entity.ID
+	}
+	response.OK(c, data, "ok")
+}
+
+func (s *FileService) ConfirmFileUpload(ctx context.Context, c *app.RequestContext) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, strconv.IntSize)
+	if err != nil || id == 0 {
+		response.Error(c, 2001, "无效的上传记录")
+		return
+	}
+	user, ok := s.requireCurrentUser(ctx, c)
+	if !ok {
+		return
+	}
+	entity, err := s.Repo.FindFileByID(uint(id))
+	if err != nil {
+		response.Error(c, 5001, "查询上传记录失败")
+		return
+	}
+	if entity.ID == 0 || entity.UserID != int(user.ID) || entity.OSSPath == "" {
+		response.Error(c, 4004, "未找到对应上传记录")
+		return
+	}
+	if !entity.UploadPending && entity.CleanupAt == nil {
+		// Retrying a successful confirmation must not change the quota.
+		response.OK(c, nil, "ok")
+		return
+	}
+	if !entity.UploadPending || entity.CleanupAt == nil || !entity.CleanupAt.After(time.Now()) {
+		response.Error(c, 4004, "上传已过期")
+		return
+	}
+	client, err := s.cosClient()
+	if err != nil {
+		response.Error(c, 5001, "暂时无法确认上传")
+		return
+	}
+	resp, err := client.Object.Head(ctx, entity.OSSPath, nil)
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil || resp == nil || resp.ContentLength < 0 {
+		response.Error(c, 5001, "未能确认文件已上传")
+		return
+	}
+	confirmed, err := s.Repo.ConfirmFileUpload(entity.ID, resp.ContentLength, time.Now())
+	if err != nil {
+		response.Error(c, 5001, "保存上传记录失败")
+		return
+	}
+	if !confirmed {
+		response.Error(c, 4004, "上传已过期或已处理")
+		return
+	}
+	response.OK(c, nil, "ok")
 }
 
 func (s *FileService) uploadLocalFile(ctx context.Context, c *app.RequestContext, fileHeader *multipart.FileHeader) {
@@ -148,6 +216,7 @@ func (s *FileService) uploadLocalFile(ctx context.Context, c *app.RequestContext
 		FileName: fileHeader.Filename,
 		Count:    count,
 		SaveName: saveName,
+		Size:     fileHeader.Size,
 	}
 	if err = c.SaveUploadedFile(fileHeader, fmt.Sprintf("./%s/%s", constant.FileBasePath, fileEntity.SaveName)); err != nil {
 		response.Error(c, 5001, "保存文件失败: "+err.Error())
@@ -172,7 +241,7 @@ func (s *FileService) FileInfo(ctx context.Context, c *app.RequestContext) {
 		response.Error(c, 5001, err.Error())
 		return
 	}
-	if entity.ID == 0 {
+	if entity.ID == 0 || entity.CleanupAt != nil {
 		response.Error(c, 4004, "未找到对应文件")
 		return
 	}
@@ -183,12 +252,13 @@ func (s *FileService) FileInfo(ctx context.Context, c *app.RequestContext) {
 	response.OK(c, utils.H{
 		"name":      name,
 		"key":       key,
-		"size":      0,
+		"size":      entity.Size,
 		"createdAt": entity.CreatedAt.Unix(),
 	}, "ok")
 }
 
 func (s *FileService) DownloadSignedFile(ctx context.Context, c *app.RequestContext) {
+	c.Header("Cache-Control", "private, no-store")
 	key := queryKey(c)
 	if key == "" {
 		response.Error(c, 2001, "缺少文件 key")
@@ -200,7 +270,7 @@ func (s *FileService) DownloadSignedFile(ctx context.Context, c *app.RequestCont
 		response.Error(c, 5001, err.Error())
 		return
 	}
-	if entity.ID == 0 {
+	if entity.ID == 0 || entity.CleanupAt != nil || entity.OSSPath == "" {
 		response.Error(c, 4004, "未找到对应文件")
 		return
 	}
@@ -210,14 +280,16 @@ func (s *FileService) DownloadSignedFile(ctx context.Context, c *app.RequestCont
 		response.Error(c, 5001, "生成下载 URL 失败: "+err.Error())
 		return
 	}
+	// Signing happens locally. Only expose the URL after a successful claim,
+	// so a signing error never consumes the last available download.
 	if entity.MaxDownload != 0 {
-		entity.DownloadCount++
-		if entity.DownloadCount >= entity.MaxDownload {
-			entity.ExpiredTime = gorm.DeletedAt{Time: time.Now(), Valid: true}
-			_ = s.deleteCOSObject(ctx, entity.OSSPath)
-			_ = s.Repo.RemoveFileByKey(entity.Key)
-		} else if err = s.Repo.SaveFile(entity); err != nil {
+		claimed, err := s.Repo.ClaimFileDownload(entity.ID, time.Now().Add(signedURLLifetime))
+		if err != nil {
 			response.Error(c, 5001, "更新下载次数失败: "+err.Error())
+			return
+		}
+		if !claimed {
+			response.Error(c, 4004, "文件已失效")
 			return
 		}
 	}
@@ -238,7 +310,7 @@ func (s *FileService) DownloadFile(ctx context.Context, c *app.RequestContext) {
 		response.Error(c, 5001, err.Error())
 		return
 	}
-	if entity.ID == 0 || entity.SaveName == "" {
+	if entity.ID == 0 || entity.SaveName == "" || entity.Count == 0 {
 		response.Error(c, 4004, "未找到可直出的本地文件")
 		return
 	}
@@ -247,13 +319,19 @@ func (s *FileService) DownloadFile(ctx context.Context, c *app.RequestContext) {
 		response.Error(c, 4004, "文件记录存在，但文件数据已被删除")
 		return
 	}
-	c.FileAttachment(filePath, entity.FileName)
 	if entity.Count > 0 {
-		entity.Count--
-		if err = s.Repo.SaveFile(entity); err != nil {
-			s.Logger.Error("update file count failed: " + err.Error())
+		claimed, err := s.Repo.ClaimLocalDownload(entity.ID)
+		if err != nil {
+			response.Error(c, 5001, "更新下载次数失败")
+			return
+		}
+		if !claimed {
+			response.Error(c, 4004, "文件已失效")
+			return
 		}
 	}
+	c.Header("Cache-Control", "private, no-store")
+	c.FileAttachment(filePath, entity.FileName)
 }
 
 func (s *FileService) ListMyFiles(ctx context.Context, c *app.RequestContext) {
@@ -324,8 +402,6 @@ func (s *FileService) DeleteFile(ctx context.Context, c *app.RequestContext) {
 			response.Error(c, 5001, "删除 COS 文件失败: "+err.Error())
 			return
 		}
-		entity.DeleteOnOssTime = gorm.DeletedAt{Time: time.Now(), Valid: true}
-		_ = s.Repo.SaveFile(entity)
 	}
 	if err = s.Repo.RemoveFile(entity.ID); err != nil {
 		response.Error(c, 5001, "删除文件数据失败: "+err.Error())
@@ -358,9 +434,10 @@ func (s *FileService) deleteFileByID(ctx context.Context, c *app.RequestContext,
 		return
 	}
 	if file.OSSPath != "" {
-		_ = s.deleteCOSObject(ctx, file.OSSPath)
-		file.DeleteOnOssTime = gorm.DeletedAt{Time: time.Now(), Valid: true}
-		_ = s.Repo.SaveFile(file)
+		if err = s.deleteCOSObject(ctx, file.OSSPath); err != nil {
+			response.Error(c, 5001, "删除 COS 文件失败")
+			return
+		}
 	}
 	if err = s.Repo.RemoveFile(file.ID); err != nil {
 		response.Error(c, 5001, "删除失败: "+err.Error())
@@ -401,7 +478,7 @@ func (s *FileService) getSignedURL(ctx context.Context, method, ossPath, name st
 	if method == http.MethodGet {
 		opt.Query.Add("response-content-disposition", fmt.Sprintf("attachment; filename=%s", name))
 	}
-	signedURL, err := client.Object.GetPresignedURL(ctx, method, ossPath, s.Config.EffectiveCOSAk(), s.Config.EffectiveCOSSk(), time.Hour, opt)
+	signedURL, err := client.Object.GetPresignedURL(ctx, method, ossPath, s.Config.EffectiveCOSAk(), s.Config.EffectiveCOSSk(), signedURLLifetime, opt)
 	if err != nil {
 		return "", err
 	}
@@ -416,7 +493,13 @@ func (s *FileService) deleteCOSObject(ctx context.Context, ossPath string) error
 	if err != nil {
 		return err
 	}
-	_, err = client.Object.Delete(ctx, ossPath)
+	resp, err := client.Object.Delete(ctx, ossPath)
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
+	}
+	if resp != nil && resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
 	return err
 }
 
@@ -432,6 +515,7 @@ func (s *FileService) cosClient() (*cos.Client, error) {
 		return nil, err
 	}
 	return cos.NewClient(&cos.BaseURL{BucketURL: u}, &http.Client{
+		Timeout: 10 * time.Second,
 		Transport: &cos.AuthorizationTransport{
 			SecretID:  ak,
 			SecretKey: sk,

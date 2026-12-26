@@ -25,12 +25,11 @@ type IRepository interface {
 	FindBlogPostByID(postID uint) (*domain.BlogPostEntity, error)
 	FindBlogPostBySlug(slug string) (*domain.BlogPostEntity, error)
 	FindPublishedBlogPostBySlugOrLegacy(value string) (*domain.BlogPostEntity, error)
-	ListBlogPosts(admin bool, offset, limit int, query, category, tag, sortBy string) (*[]domain.BlogPostEntity, int64, error)
+	ListBlogPosts(query BlogPostListQuery) (*BlogPostPage, error)
 	FindBlogRevisionByID(revisionID uint) (*domain.BlogRevisionEntity, error)
 	ListBlogRevisions(postID uint) (*[]domain.BlogRevisionEntity, error)
 	CreateBlogPost(post *domain.BlogPostEntity, revision *domain.BlogRevisionEntity, publish bool) error
-	SaveBlogDraft(postID, baseRevisionID uint, revision *domain.BlogRevisionEntity) (*domain.BlogPostEntity, error)
-	UpdateBlogPostIdentity(postID uint, slug, legacyPermalink string) error
+	SaveBlogDraft(postID, baseRevisionID uint, revision *domain.BlogRevisionEntity, publish bool) (*domain.BlogPostEntity, error)
 	PublishBlogPost(postID uint) (*domain.BlogPostEntity, error)
 	SetBlogPostStatus(postID uint, status string) error
 	SetBlogPostPinned(postID uint, pinned bool, pinnedAt *time.Time) error
@@ -53,6 +52,10 @@ type IRepository interface {
 	ListFiles(userID *uint) (*[]domain.FileEntity, error)
 	CountFilesByUserID(userID uint) (int64, error)
 	SaveFile(user *domain.FileEntity) error
+	ClaimFileDownload(fileID uint, deleteAfter time.Time) (bool, error)
+	ClaimLocalDownload(fileID uint) (bool, error)
+	ConfirmFileUpload(fileID uint, size int64, now time.Time) (bool, error)
+	ListExpiredFileObjects(now time.Time, afterID uint, limit int) ([]domain.FileEntity, error)
 	RemoveFile(fileID uint) error
 	RemoveFileByKey(fileKey string) error
 
@@ -107,6 +110,9 @@ func NewRepository(db *gorm.DB) IRepository {
 	}
 	if err := db.AutoMigrate(&domain.BlogRevisionEntity{}); err != nil {
 		panic("migrate blog revision model failed: " + err.Error())
+	}
+	if err := db.AutoMigrate(&domain.BlogPostAliasEntity{}); err != nil {
+		panic("migrate blog post aliases failed: " + err.Error())
 	}
 	if err := db.AutoMigrate(&domain.BlogAssetEntity{}); err != nil {
 		panic("migrate blog asset model failed: " + err.Error())

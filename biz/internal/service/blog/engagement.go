@@ -69,10 +69,9 @@ func (s *BlogService) ListPublicComments(ctx context.Context, c *app.RequestCont
 	if !ok {
 		return
 	}
-	page := positiveQueryInt(c, "page", 1)
-	pageSize := positiveQueryInt(c, "pageSize", 30)
-	if pageSize > 100 {
-		pageSize = 100
+	page, pageSize, ok := blogPagination(c, 30)
+	if !ok {
+		return
 	}
 	comments, total, err := s.Repo.ListApprovedBlogComments(post.ID, (page-1)*pageSize, pageSize)
 	if err != nil {
@@ -139,10 +138,9 @@ func (s *BlogService) ListAdminComments(ctx context.Context, c *app.RequestConte
 		response.Error(c, 2001, "评论状态无效")
 		return
 	}
-	page := positiveQueryInt(c, "page", 1)
-	pageSize := positiveQueryInt(c, "pageSize", 50)
-	if pageSize > 100 {
-		pageSize = 100
+	page, pageSize, ok := blogPagination(c, 50)
+	if !ok {
+		return
 	}
 	comments, total, err := s.Repo.ListBlogComments(status, (page-1)*pageSize, pageSize)
 	if err != nil {

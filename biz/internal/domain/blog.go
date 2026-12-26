@@ -33,10 +33,22 @@ type BlogPostEntity struct {
 
 func (BlogPostEntity) TableName() string { return "blog_posts" }
 
+// BlogPostAliasEntity reserves each public URL for its original post. The
+// current slug is still read from blog_posts, including pre-migration rows.
+type BlogPostAliasEntity struct {
+	Address string `gorm:"primaryKey;size:191"`
+	PostID  uint   `gorm:"not null;index"`
+}
+
+func (BlogPostAliasEntity) TableName() string { return "blog_post_aliases" }
+
 type BlogRevisionEntity struct {
 	do.BaseModel
-	PostID          uint   `gorm:"uniqueIndex:idx_blog_revision_version,priority:1;index" json:"post_id"`
-	Version         int    `gorm:"uniqueIndex:idx_blog_revision_version,priority:2" json:"version"`
+	PostID  uint `gorm:"uniqueIndex:idx_blog_revision_version,priority:1;index" json:"post_id"`
+	Version int  `gorm:"uniqueIndex:idx_blog_revision_version,priority:2" json:"version"`
+	// Older revisions have no slug. In that case use the post's current address.
+	Slug            string `gorm:"size:191" json:"slug"`
+	LegacyPermalink string `gorm:"size:191" json:"legacy_permalink"`
 	Title           string `gorm:"size:512" json:"title"`
 	Description     string `gorm:"type:text" json:"description"`
 	ContentMarkdown string `gorm:"type:text" json:"content_markdown"`

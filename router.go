@@ -60,6 +60,7 @@ func customizedRegister(r *server.Hertz) {
 	fileApi := api.Group("/files")
 
 	fileApi.POST("", append(middlewire.UserMiddleware(), App.FileService.UploadFile)...)
+	fileApi.POST("/:id/confirm", append(middlewire.UserMiddleware(), App.FileService.ConfirmFileUpload)...)
 	fileApi.GET("/mine", append(middlewire.UserMiddleware(), App.FileService.ListMyFiles)...)
 	fileApi.GET("", App.FileService.FileInfo)
 	fileApi.GET("/download", App.FileService.DownloadSignedFile)

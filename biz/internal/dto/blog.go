@@ -11,13 +11,14 @@ type SaveBlogPostReq struct {
 	Tags             []string `json:"tags"`
 	ChangeSummary    string   `json:"changeSummary"`
 	BaseRevisionID   uint     `json:"baseRevisionId"`
-	LegacyPermalink  string   `json:"legacyPermalink"`
+	LegacyPermalink  *string  `json:"legacyPermalink"`
 	PublishAfterSave bool     `json:"publishAfterSave"`
 }
 
 type BlogPostDTO struct {
 	DatabaseID          uint     `json:"databaseId"`
 	Slug                string   `json:"slug"`
+	PublishedSlug       string   `json:"publishedSlug,omitempty"`
 	LegacyPermalink     string   `json:"legacyPermalink,omitempty"`
 	Status              string   `json:"status"`
 	Title               string   `json:"title"`
@@ -43,15 +44,25 @@ type BlogPostDTO struct {
 }
 
 type BlogPostListDTO struct {
-	Items    []*BlogPostDTO `json:"items"`
-	Total    int64          `json:"total"`
-	Page     int            `json:"page"`
-	PageSize int            `json:"pageSize"`
+	Items      []*BlogPostDTO `json:"items"`
+	Total      int64          `json:"total"`
+	TotalAll   int64          `json:"totalAll"`
+	Categories []BlogFacetDTO `json:"categories"`
+	Tags       []BlogFacetDTO `json:"tags"`
+	Page       int            `json:"page"`
+	PageSize   int            `json:"pageSize"`
+}
+
+type BlogFacetDTO struct {
+	Label string `json:"label"`
+	Count int    `json:"count"`
 }
 
 type BlogRevisionDTO struct {
 	RevisionID      uint     `json:"revisionId"`
 	PostID          uint     `json:"postId"`
+	Slug            string   `json:"slug,omitempty"`
+	LegacyPermalink string   `json:"legacyPermalink,omitempty"`
 	Version         int      `json:"version"`
 	Title           string   `json:"title"`
 	Description     string   `json:"description"`

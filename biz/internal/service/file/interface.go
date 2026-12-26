@@ -16,6 +16,7 @@ type FileService struct {
 
 type IFileService interface {
 	UploadFile(ctx context.Context, c *app.RequestContext)
+	ConfirmFileUpload(ctx context.Context, c *app.RequestContext)
 	DownloadFile(ctx context.Context, c *app.RequestContext)
 	DownloadSignedFile(ctx context.Context, c *app.RequestContext)
 	FileInfo(ctx context.Context, c *app.RequestContext)
@@ -25,9 +26,11 @@ type IFileService interface {
 }
 
 func NewFileService(repo repo.IRepository, config *config.Config, logger *logrus.Logger) IFileService {
-	return &FileService{
+	service := &FileService{
 		Repo:   repo,
 		Config: config,
 		Logger: logger,
 	}
+	go service.runObjectCleanup()
+	return service
 }

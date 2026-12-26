@@ -6,9 +6,10 @@ type UploadFileReq struct {
 }
 
 type SignedUploadFileReq struct {
-	Name        string `json:"name"`
-	Key         string `json:"key"`
-	MaxDownload int32  `json:"maxDownload"`
+	Name                string `json:"name"`
+	Key                 string `json:"key"`
+	MaxDownload         int32  `json:"maxDownload"`
+	RequireConfirmation bool   `json:"requireConfirmation"`
 }
 
 type DeleteFileReq struct {
